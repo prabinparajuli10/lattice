@@ -1,0 +1,292 @@
+# The semantic model.
+#
+# One file describing what the tables are, what grain each sits at, how they
+# relate, and which measures are valid where. Everything else in this repo is
+# generated from it.
+#
+# The reason to write this down rather than let people join tables in the
+# workbook UI is the fan trap. Sigma will happily join orders to order lines and
+# then sum the order amount, and the answer will be wrong by however many lines
+# an average order has. It will not warn anyone. The number looks plausible, it
+# gets into a board deck, and it is found six weeks later by somebody
+# reconciling against finance.
+
+[warehouse]
+dialect = "duckdb"           # duckdb | snowflake | bigquery
+database = "analytics"
+schema = "main"
+
+# ---------------------------------------------------------------------------
+# Dimensions.
+
+[[table]]
+name = "dim_customer"
+sql_table = "dim_customer"
+primary_key = ["customer_id"]
+grain = "one row per customer"
+description = "Customer master. Current state only, no history."
+
+  [[table.dimension]]
+  name = "customer_id"
+  sql = "customer_id"
+  type = "string"
+  hidden = true
+
+  [[table.dimension]]
+  name = "region"
+  sql = "region"
+  type = "string"
+  description = "Sales region the customer is billed in"
+
+  [[table.dimension]]
+  name = "segment"
+  sql = "segment"
+  type = "string"
+
+  [[table.dimension]]
+  name = "signup_date"
+  sql = "signup_date"
+  type = "date"
+
+  [[table.measure]]
+  name = "customer_count"
+  agg = "count_distinct"
+  sql = "customer_id"
+  description = "Distinct customers. Counts customers, not orders."
+
+[[table]]
+name = "dim_product"
+sql_table = "dim_product"
+primary_key = ["product_id"]
+grain = "one row per product"
+
+  [[table.dimension]]
+  name = "product_id"
+  sql = "product_id"
+  type = "string"
+  hidden = true
+
+  [[table.dimension]]
+  name = "category"
+  sql = "category"
+  type = "string"
+
+  [[table.dimension]]
+  name = "brand"
+  sql = "brand"
+  type = "string"
+
+  [[table.measure]]
+  name = "product_count"
+  agg = "count_distinct"
+  sql = "product_id"
+
+# ---------------------------------------------------------------------------
+# Facts. Three of them, at three different grains, which is the whole problem.
+
+[[table]]
+name = "fct_orders"
+sql_table = "fct_orders"
+primary_key = ["order_id"]
+grain = "one row per order"
+description = """
+Order header. gross_amount is the whole order, so it is only meaningful at a
+grain of one order or coarser. Group it by anything below an order and it is
+counted more than once."""
+
+  [[table.dimension]]
+  name = "order_id"
+  sql = "order_id"
+  type = "string"
+  hidden = true
+
+  [[table.dimension]]
+  name = "order_date"
+  sql = "CAST(order_ts AS DATE)"
+  type = "date"
+
+  [[table.dimension]]
+  name = "order_month"
+  sql = "DATE_TRUNC('month', order_ts)"
+  type = "date"
+
+  [[table.dimension]]
+  name = "order_status"
+  sql = "status"
+  type = "string"
+
+  [[table.measure]]
+  name = "order_count"
+  agg = "count_distinct"
+  sql = "order_id"
+
+  [[table.measure]]
+  name = "gross_revenue"
+  agg = "sum"
+  sql = "gross_amount"
+  description = "Order value before discount. Lives at order grain."
+
+  [[table.measure]]
+  name = "discount"
+  agg = "sum"
+  sql = "discount_amount"
+
+  [[table.measure]]
+  name = "average_order_value"
+  agg = "custom"
+  # Written as a ratio of two sums rather than as AVG. An average of averages
+  # is not an average, and the moment anyone rolls a monthly AVG up to a
+  # quarter it is wrong.
+  sql = "SUM(gross_amount) / NULLIF(COUNT(DISTINCT order_id), 0)"
+  description = "Sum of order value over count of orders, computed at the level being displayed."
+
+[[table]]
+name = "fct_order_lines"
+sql_table = "fct_order_lines"
+primary_key = ["order_line_id"]
+grain = "one row per line on an order"
+
+  [[table.dimension]]
+  name = "order_line_id"
+  sql = "order_line_id"
+  type = "string"
+  hidden = true
+
+  [[table.measure]]
+  name = "line_revenue"
+  agg = "sum"
+  sql = "line_amount"
+  description = "Sums to the order total. Safe to break down by product."
+
+  [[table.measure]]
+  name = "units"
+  agg = "sum"
+  sql = "quantity"
+
+  [[table.measure]]
+  name = "line_count"
+  agg = "count"
+  sql = "*"
+
+[[table]]
+name = "fct_shipments"
+sql_table = "fct_shipments"
+primary_key = ["shipment_id"]
+grain = "one row per shipment"
+description = """
+An order can ship in more than one parcel. That is what makes this a fan trap
+against fct_orders rather than a harmless join."""
+
+  [[table.dimension]]
+  name = "shipment_id"
+  sql = "shipment_id"
+  type = "string"
+  hidden = true
+
+  [[table.dimension]]
+  name = "carrier"
+  sql = "carrier"
+  type = "string"
+
+  [[table.dimension]]
+  name = "ship_date"
+  sql = "CAST(shipped_ts AS DATE)"
+  type = "date"
+
+  [[table.measure]]
+  name = "shipping_cost"
+  agg = "sum"
+  sql = "shipping_cost"
+
+  [[table.measure]]
+  name = "shipment_count"
+  agg = "count_distinct"
+  sql = "shipment_id"
+
+[[table]]
+name = "fct_marketing_spend"
+sql_table = "fct_marketing_spend"
+primary_key = ["spend_id"]
+grain = "one row per channel per region per day"
+# Deliberately related to nothing. Saying so here is the difference between a
+# decision and an omission: without it the checker cannot tell this apart from
+# a relationship somebody forgot to write, and it is right to ask.
+standalone = true
+description = """
+Shares no key with orders. It relates to them only through region and date,
+which is a conformed dimension join and not a foreign key. Joining it to orders
+on region alone multiplies both sides."""
+
+  [[table.dimension]]
+  name = "spend_id"
+  sql = "spend_id"
+  type = "string"
+  hidden = true
+
+  [[table.dimension]]
+  name = "channel"
+  sql = "channel"
+  type = "string"
+
+  [[table.dimension]]
+  name = "spend_date"
+  sql = "spend_date"
+  type = "date"
+
+  [[table.dimension]]
+  name = "spend_month"
+  sql = "DATE_TRUNC('month', spend_date)"
+  type = "date"
+  # Conformed, not joined. There is no key between marketing spend and orders,
+  # but both carry a month that means the same thing, so the planner can line
+  # the two aggregates up on it afterwards. Declaring this is what lets a
+  # workbook put spend and revenue on one chart without a join that multiplies
+  # both sides.
+  conforms_to = "fct_orders.order_month"
+
+  [[table.dimension]]
+  name = "spend_region"
+  sql = "region"
+  type = "string"
+  conforms_to = "dim_customer.region"
+
+  [[table.measure]]
+  name = "marketing_spend"
+  agg = "sum"
+  sql = "amount"
+
+# ---------------------------------------------------------------------------
+# Relationships.
+#
+# Direction matters and is not decoration. `many_to_one` means one row on the
+# left matches at most one row on the right, so traversing left to right cannot
+# fan out. Traversing the other way can, and the planner refuses to.
+
+[[relationship]]
+name = "orders_to_customer"
+many = "fct_orders"
+one = "dim_customer"
+on = [["customer_id", "customer_id"]]
+
+[[relationship]]
+name = "lines_to_orders"
+many = "fct_order_lines"
+one = "fct_orders"
+on = [["order_id", "order_id"]]
+
+[[relationship]]
+name = "lines_to_product"
+many = "fct_order_lines"
+one = "dim_product"
+on = [["product_id", "product_id"]]
+
+[[relationship]]
+name = "shipments_to_orders"
+many = "fct_shipments"
+one = "fct_orders"
+on = [["order_id", "order_id"]]
+
+# fct_marketing_spend is deliberately not related to anything. It conforms on
+# region and month, and the planner joins the two facts on those columns after
+# aggregating each of them separately. There is no foreign key here to declare
+# and declaring one would be a lie the query planner would act on.
